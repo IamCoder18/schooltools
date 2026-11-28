@@ -66,10 +66,11 @@ var (
 	archiveUpdateWait      bool
 	archiveUpdateInterval  time.Duration
 
-	archiveFindExt  string
-	archiveFindType string
-	archiveFindWith bool
-	archiveFindMiss bool
+	archiveFindExt   string
+	archiveFindType  string
+	archiveFindState string
+	archiveFindWith  bool
+	archiveFindMiss  bool
 
 	archiveShowKind string
 
@@ -114,6 +115,7 @@ func init() {
 
 	archiveFindCmd.Flags().StringVar(&archiveFindExt, "ext", "", "Filter by URL extension (e.g. pdf, docx)")
 	archiveFindCmd.Flags().StringVar(&archiveFindType, "type", "", "Filter by topic type (File, Link)")
+	archiveFindCmd.Flags().StringVar(&archiveFindState, "state", "", "Filter by liveness: active|removed (removed = deleted in D2L, kept on disk)")
 	archiveFindCmd.Flags().BoolVar(&archiveFindWith, "with-bodies", false, "Only show topics whose file body exists on disk")
 	archiveFindCmd.Flags().BoolVar(&archiveFindMiss, "missing-bodies", false, "Only show File topics whose file body is missing on disk")
 
@@ -205,6 +207,11 @@ func runArchiveStatus() error {
 	fmt.Printf("Schema: v%d (store v%d)\n", st.SchemaVersion, st.StoreVersion)
 	fmt.Printf("Courses: %d    Topics: %d    File topics: %d\n", st.Courses, st.Topics, st.FileTopics)
 	fmt.Printf("Bodies: %d present, %d missing\n", st.BodiesPresent, st.MissingBodies)
+	if st.RemovedTopics > 0 || st.RemovedCourses > 0 {
+		fmt.Printf("Removed upstream (kept on disk): %d topic%s, %d course%s\n",
+			st.RemovedTopics, plural(st.RemovedTopics),
+			st.RemovedCourses, plural(st.RemovedCourses))
+	}
 	fmt.Printf("Blobs:  %d metadata (%s) + %d bodies (%s)\n",
 		st.MetaBlobs, humanBytes(st.MetaBytes),
 		st.BodyBlobs, humanBytes(st.BodyBytes))
@@ -358,6 +365,8 @@ func runArchiveUpdate(args []string) error {
 			"bodiesNew":      result.BodiesFetched,
 			"bodiesReused":   result.BodiesReused,
 			"bodiesFailed":   result.BodiesFailed,
+			"removedTopics":  result.RemovedTopics,
+			"removedCourses": result.RemovedCourses,
 			"elapsedSeconds": elapsed.Seconds(),
 		}
 		if pres != nil {
@@ -387,6 +396,11 @@ func runArchiveUpdate(args []string) error {
 		fmt.Println("File bodies: skipped (--no-bodies)")
 	} else {
 		fmt.Println("File bodies: 0 fetched (no eligible File topics this pass).")
+	}
+	if result.RemovedTopics > 0 || result.RemovedCourses > 0 {
+		fmt.Printf("Removed upstream: %d topic%s, %d course%s (kept on disk)\n",
+			result.RemovedTopics, plural(result.RemovedTopics),
+			result.RemovedCourses, plural(result.RemovedCourses))
 	}
 	if pres != nil {
 		printArchiveProgressResult(*pres, false)
@@ -443,6 +457,8 @@ func runArchiveUpdateDryRun(args []string, abs string) error {
 			"topicsUnchanged":  result.TopicsStale,
 			"topicsBroken":     result.TopicsBroken,
 			"bodiesWouldFetch": result.BodiesWouldFetch,
+			"removedTopics":    result.RemovedTopics,
+			"removedCourses":   result.RemovedCourses,
 			"elapsedSeconds":   elapsed.Seconds(),
 			"perCourse":        result.PerCourse,
 		}
@@ -465,6 +481,11 @@ func runArchiveUpdateDryRun(args []string, abs string) error {
 		result.TopicsChecked, result.TopicsWouldFetch, result.TopicsStale, broken)
 	if result.BodiesWouldFetch > 0 {
 		fmt.Printf("Bodies: %d would fill (convergence)\n", result.BodiesWouldFetch)
+	}
+	if result.RemovedTopics > 0 || result.RemovedCourses > 0 {
+		fmt.Printf("Would mark removed upstream: %d topic%s, %d course%s (kept on disk)\n",
+			result.RemovedTopics, plural(result.RemovedTopics),
+			result.RemovedCourses, plural(result.RemovedCourses))
 	}
 	if result.TopicsWouldFetch == 0 && result.BodiesWouldFetch == 0 {
 		if result.TopicsBroken > 0 {
@@ -659,14 +680,28 @@ func runArchiveList() error {
 		return nil
 	}
 	if archiveJSON {
-		items := make([]archive.IndexEntry, 0, len(cids))
+		type listItem struct {
+			archive.IndexEntry
+			State string `json:"state"`
+		}
+		items := make([]listItem, 0, len(cids))
 		for _, cid := range cids {
 			ci := store.Courses[cid]
 			e := store.Index.Courses[cid]
 			if e == nil {
-				e = &archive.IndexEntry{OrgUnitId: cid, Name: ci.Name, Code: ci.Code, IsActive: ci.IsActive}
+				e = &archive.IndexEntry{OrgUnitId: cid}
+				if ci != nil {
+					e.Name, e.Code, e.IsActive = ci.Name, ci.Code, ci.IsActive
+				}
 			}
-			items = append(items, *e)
+			state := "active"
+			if ci != nil && !ci.RemovedAt.IsZero() {
+				state = "removed"
+				e.RemovedAt = ci.RemovedAt
+			} else if !e.RemovedAt.IsZero() {
+				state = "removed"
+			}
+			items = append(items, listItem{IndexEntry: *e, State: state})
 		}
 		out, _ := json.MarshalIndent(map[string]any{
 			"count":     len(items),
@@ -678,7 +713,7 @@ func runArchiveList() error {
 		return nil
 	}
 	if archivePlain {
-		if err := tsvWriteLine(os.Stdout, "id", "code", "name", "active", "topics", "toc"); err != nil {
+		if err := tsvWriteLine(os.Stdout, "id", "code", "name", "active", "topics", "toc", "state"); err != nil {
 			return err
 		}
 		for _, cid := range cids {
@@ -698,7 +733,7 @@ func runArchiveList() error {
 			}
 			if err := tsvWriteLine(os.Stdout,
 				cid, row.Code, row.Name, active,
-				strconv.Itoa(len(ci.Topics)), toc,
+				strconv.Itoa(len(ci.Topics)), toc, archiveCourseState(ci, e),
 			); err != nil {
 				return err
 			}
@@ -721,17 +756,30 @@ func runArchiveList() error {
 			cid, active, codeOf(e, ci), nameOf(e, ci),
 			fmt.Sprintf("%d", len(ci.Topics)),
 			toc,
+			archiveCourseState(ci, e),
 		})
 	}
 	out := table.Render(table.Options{
-		Headers: []string{"ID", "Active", "Code", "Name", "Topics", "TOC fetched"},
+		Headers: []string{"ID", "Active", "Code", "Name", "Topics", "TOC fetched", "State"},
 		Widths: table.Widths([]table.ColumnSpec{
-			table.Fixed(8), table.Fixed(6), table.Fixed(8), table.Flex(20), table.Fixed(6), table.Flex(10),
+			table.Fixed(8), table.Fixed(6), table.Fixed(8), table.Flex(20), table.Fixed(6), table.Flex(10), table.Fixed(8),
 		}, table.TerminalWidth()),
 		Rows: rows,
 	})
 	fmt.Print(out)
 	return nil
+}
+
+// courseState renders "removed" when either the per-course index or the
+// global index entry marks the course as no longer offered.
+func archiveCourseState(ci *archive.CourseIndex, e *archive.IndexEntry) string {
+	if ci != nil && !ci.RemovedAt.IsZero() {
+		return "removed"
+	}
+	if e != nil && !e.RemovedAt.IsZero() {
+		return "removed"
+	}
+	return "active"
 }
 
 func codeOf(e *archive.IndexEntry, ci *archive.CourseIndex) string {
@@ -795,7 +843,8 @@ var archiveFindCmd = &cobra.Command{
 		"All tokens must match (AND). Use --ext to filter by file extension,\n" +
 		"--type File|Link to filter by topic type, --with-bodies for topics\n" +
 		"whose file body exists on disk, --missing-bodies for File topics\n" +
-		"whose file body is missing on disk.\n\n" +
+		"whose file body is missing on disk, and --state active|removed to\n" +
+		"show only live topics or only topics deleted in D2L but kept on disk.\n\n" +
 		"Examples:\n" +
 		"  schooltools archive find safety contract\n" +
 		"  schooltools archive find --type File --ext pdf\n" +
@@ -816,6 +865,7 @@ func runArchiveFind(args []string) error {
 		Ext:              archiveFindExt,
 		CourseIDs:        archiveCourses,
 		Type:             archiveFindType,
+		State:            archiveFindState,
 		WithBodiesOnDisk: archiveFindWith,
 		MissingBodies:    archiveFindMiss,
 	}
@@ -830,7 +880,7 @@ func runArchiveFind(args []string) error {
 		return nil
 	}
 	if archivePlain {
-		if err := tsvWriteLine(os.Stdout, "topicId", "course", "code", "ext", "hasBody", "title", "url"); err != nil {
+		if err := tsvWriteLine(os.Stdout, "topicId", "course", "code", "ext", "hasBody", "state", "title", "url"); err != nil {
 			return err
 		}
 		for _, h := range hits {
@@ -843,7 +893,7 @@ func runArchiveFind(args []string) error {
 				hb = "yes"
 			}
 			if err := tsvWriteLine(os.Stdout,
-				strconv.Itoa(h.TopicID), h.CourseID, h.CourseCode, ext, hb, h.Title, h.URL,
+				strconv.Itoa(h.TopicID), h.CourseID, h.CourseCode, ext, hb, h.State, h.Title, h.URL,
 			); err != nil {
 				return err
 			}
@@ -870,15 +920,16 @@ func runArchiveFind(args []string) error {
 			ext,
 			h.Type,
 			hb,
+			h.State,
 			relTime(h.LastModified),
 			truncate(h.Title, 50),
 		}
 	}
 	out := table.Render(table.Options{
-		Headers: []string{"TopicId", "Code", "Ext", "Type", "Body", "Modified", "Title"},
+		Headers: []string{"TopicId", "Code", "Ext", "Type", "Body", "State", "Modified", "Title"},
 		Widths: table.Widths([]table.ColumnSpec{
 			table.Fixed(8), table.Fixed(8), table.Fixed(6),
-			table.Fixed(6), table.Fixed(6), table.Flex(10), table.Flex(24),
+			table.Fixed(6), table.Fixed(6), table.Fixed(8), table.Flex(10), table.Flex(24),
 		}, table.TerminalWidth()),
 		Rows: rows,
 	})
@@ -916,7 +967,19 @@ func runArchiveShow(ref string) error {
 			res.Kind, res.BlobID, res.BlobPath)
 	}
 	t := res.Ref.Topic
+	state := archive.TopicState(t)
+	versions := archive.TopicVersions(archiveDir, t)
+
 	if archiveJSON {
+		meta := make([]archive.VersionView, 0, len(t.Versions))
+		body := make([]archive.VersionView, 0, len(t.BodyVersions))
+		for _, v := range versions {
+			if v.Kind == "body" {
+				body = append(body, v)
+			} else {
+				meta = append(meta, v)
+			}
+		}
 		out := map[string]any{
 			"topicId":      t.TopicID,
 			"title":        t.Title,
@@ -924,9 +987,11 @@ func runArchiveShow(ref string) error {
 			"url":          t.URL,
 			"lastModified": t.LastModified,
 			"current":      t.Current,
-			"versions":     t.Versions,
 			"currentBody":  t.CurrentBody,
-			"bodyVersions": t.BodyVersions,
+			"state":        state,
+			"removedAt":    t.RemovedAt,
+			"versions":     meta,
+			"bodyVersions": body,
 			"courseId":     res.Ref.CourseID,
 			"courseCode":   res.Ref.CourseCode,
 			"courseName":   res.Ref.CourseName,
@@ -937,15 +1002,21 @@ func runArchiveShow(ref string) error {
 	}
 	if archivePlain {
 		if err := tsvWriteLine(os.Stdout,
-			"topicId", "course", "code", "title", "type", "current", "currentBody", "versions", "bodyVersions",
+			"topicId", "course", "code", "title", "type", "state",
+			"kind", "id", "path", "exists", "size", "saved", "lastModified", "current",
 		); err != nil {
 			return err
 		}
-		return tsvWriteLine(os.Stdout,
-			strconv.Itoa(t.TopicID), res.Ref.CourseID, res.Ref.CourseCode, t.Title, t.Type,
-			t.Current, t.CurrentBody,
-			strconv.Itoa(len(t.Versions)), strconv.Itoa(len(t.BodyVersions)),
-		)
+		for _, v := range versions {
+			if err := tsvWriteLine(os.Stdout,
+				strconv.Itoa(t.TopicID), res.Ref.CourseID, res.Ref.CourseCode, t.Title, t.Type, state,
+				v.Kind, v.ID, v.Path, yesNo(v.Exists), strconv.FormatInt(v.Size, 10),
+				absTime(v.SavedAt), absTime(v.LastModified), yesNo(v.Current),
+			); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 	fmt.Printf("Archived topic %d in course %s (%s, %q)\n",
 		t.TopicID, res.Ref.CourseID, res.Ref.CourseCode, res.Ref.CourseName)
@@ -957,35 +1028,71 @@ func runArchiveShow(ref string) error {
 		fmt.Printf("  url:          %s\n", t.URL)
 	}
 	if !t.LastModified.IsZero() {
-		fmt.Printf("  lastModified: %s (%s)\n",
-			t.LastModified.UTC().Format("2006-01-02T15:04:05Z"), relTime(t.LastModified))
+		fmt.Printf("  lastModified: %s (%s)\n", absTime(t.LastModified), relTime(t.LastModified))
 	}
+	if state == "removed" {
+		fmt.Printf("  state:        removed from D2L %s (kept on disk)\n", relTime(t.RemovedAt))
+	} else {
+		fmt.Printf("  state:        active\n")
+	}
+
 	fmt.Printf("\n  metadata current: %s (%d version%s on record)\n",
 		t.Current, len(t.Versions), plural(len(t.Versions)))
-	for i, v := range t.Versions {
-		fmt.Printf("    meta v%-3d uuid=%s  size=%d  saved=%s",
-			i+1, v.UUID, v.Size, v.SavedAt.UTC().Format("2006-01-02T15:04:05Z"))
+	for _, v := range versions {
+		if v.Kind != "metadata" {
+			continue
+		}
+		fmt.Printf("    %s %s  size=%d  saved=%s", marker(v.Current), v.ID, v.Size, absTime(v.SavedAt))
 		if !v.LastModified.IsZero() {
-			fmt.Printf("  lastMod=%s", v.LastModified.UTC().Format("2006-01-02T15:04:05Z"))
+			fmt.Printf("  lastMod=%s", absTime(v.LastModified))
 		}
 		fmt.Println()
+		fmt.Printf("      path  %s   [%s]\n", v.Path, existsLabel(v.Exists))
 	}
-	if t.CurrentBody != "" {
-		fmt.Printf("\n  body current:    %s (%d version%s on record)\n",
+
+	if t.CurrentBody != "" || len(t.BodyVersions) > 0 {
+		fmt.Printf("\n  body current: %s (%d version%s on record)\n",
 			t.CurrentBody, len(t.BodyVersions), plural(len(t.BodyVersions)))
-		fmt.Printf("  body path:       %s\n", archive.BodyPath(archiveDir, t.CurrentBody))
-		for i, b := range t.BodyVersions {
-			ct := ""
-			if b.ContentType != "" {
-				ct = "  type=" + b.ContentType
+		for _, v := range versions {
+			if v.Kind != "body" {
+				continue
 			}
-			fmt.Printf("    body v%-3d sha=%s  size=%d  downloaded=%s%s\n",
-				i+1, b.SHA256, b.Size, b.DownloadedAt.UTC().Format("2006-01-02T15:04:05Z"), ct)
+			ct := ""
+			if v.ContentType != "" {
+				ct = "  type=" + v.ContentType
+			}
+			fmt.Printf("    %s %s  size=%d  downloaded=%s%s\n",
+				marker(v.Current), v.ID, v.Size, absTime(v.SavedAt), ct)
+			fmt.Printf("      path  %s   [%s]\n", v.Path, existsLabel(v.Exists))
 		}
 	} else if t.Type == "File" && t.URL != "" {
 		fmt.Println("\n  (no file body archived yet — run `archive update` to fill it)")
 	}
 	return nil
+}
+
+// marker prefixes a revision line with "*" when it is the current one.
+func marker(current bool) string {
+	if current {
+		return "*"
+	}
+	return " "
+}
+
+// existsLabel renders the on-disk state of a revision for human output.
+func existsLabel(ok bool) string {
+	if ok {
+		return "exists"
+	}
+	return "missing — pruned"
+}
+
+// absTime formats a timestamp as UTC RFC3339, or "never" for the zero time.
+func absTime(t time.Time) string {
+	if t.IsZero() {
+		return "never"
+	}
+	return t.UTC().Format("2006-01-02T15:04:05Z")
 }
 
 var archiveCatCmd = &cobra.Command{
@@ -1028,7 +1135,8 @@ func runArchiveCat(ref string) error {
 			return err
 		}
 		if body == nil {
-			return fmt.Errorf("body blob %s not found on disk", res.BlobID)
+			return fmt.Errorf("body revision %s is not on disk at %s (pruned; only current versions remain after `archive prune --delete`)",
+				res.BlobID, res.BlobPath)
 		}
 		_, err = os.Stdout.Write(body)
 		return err
@@ -1041,7 +1149,8 @@ func runArchiveCat(ref string) error {
 		return err
 	}
 	if blob == nil {
-		return fmt.Errorf("metadata blob %s not found on disk", res.BlobID)
+		return fmt.Errorf("metadata revision %s is not on disk at %s (pruned; only current versions remain after `archive prune --delete`)",
+			res.BlobID, res.BlobPath)
 	}
 	var parsed any
 	if json.Unmarshal(blob, &parsed) == nil {

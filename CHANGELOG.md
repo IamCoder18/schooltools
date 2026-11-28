@@ -6,6 +6,28 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- **Archive liveness tracking (schema v5).** Topics, files, and courses that
+  D2L has deleted are now marked `removedAt` and kept on disk instead of
+  silently lingering or aborting the pass:
+  - `archive update` marks a topic removed when a successful TOC no longer
+    lists it, and clears the mark if it reappears. A course missing from
+    `manageCourses` on a full pass (or whose TOC returns 404) is marked
+    removed and the pass continues with the remaining courses.
+  - `archive` (status), `archive list`, and `archive find` show a `state`
+    column/field (`active` / `removed`) and report removed counts;
+    `archive find --state removed` lists deleted-but-kept topics.
+  - The store is append-only: a removed topic's current blob and full
+    revision history stay reachable.
+- **Per-revision on-disk paths.** `archive show <ref>` now lists every
+  metadata and body revision with its absolute path and whether it still
+  exists (`[exists]` / `[missing — pruned]`), marking the current one with
+  `*`. `--json` returns enriched `versions` / `bodyVersions` (with `path`,
+  `exists`, `current`); `--plain` emits one TSV row per revision. Revisions
+  are addressed by the id shown (metadata uuid, body sha256) via
+  `archive cat` / `archive path`, which now report a clear "pruned" error
+  for a revision whose blob is gone.
+
 ## [0.4.0] - 2026-11-17
 
 ### Added

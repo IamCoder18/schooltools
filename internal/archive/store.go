@@ -32,6 +32,7 @@ type SearchQuery struct {
 	Ext              string
 	CourseIDs        []string
 	Type             string
+	State            string
 	WithBodies       bool
 	WithBodiesOnDisk bool
 	MissingBodies    bool
@@ -50,6 +51,70 @@ type SearchHit struct {
 	Current      string    `json:"current,omitempty"`
 	CurrentBody  string    `json:"currentBody,omitempty"`
 	HasBody      bool      `json:"hasBody"`
+	State        string    `json:"state"`
+	RemovedAt    time.Time `json:"removedAt,omitempty"`
+}
+
+// VersionView is a read-only, enriched view of one saved revision. It is
+// derived from a TopicIndex plus the on-disk store; the path and exists
+// fields are never persisted, so the stored schema stays clean.
+type VersionView struct {
+	Kind         string    `json:"kind"` // "metadata" | "body"
+	ID           string    `json:"id"`   // uuid (metadata) or sha256 (body)
+	Path         string    `json:"path"`
+	Exists       bool      `json:"exists"`
+	Size         int64     `json:"size"`
+	SavedAt      time.Time `json:"savedAt"`
+	LastModified time.Time `json:"lastModified,omitempty"`
+	ContentType  string    `json:"contentType,omitempty"`
+	Current      bool      `json:"current"`
+}
+
+// TopicVersions returns every saved revision of t, newest last, enriched
+// with its absolute on-disk path and whether that path currently exists.
+// Metadata revisions come first, then body revisions.
+func TopicVersions(root string, t *TopicIndex) []VersionView {
+	if t == nil {
+		return nil
+	}
+	out := make([]VersionView, 0, len(t.Versions)+len(t.BodyVersions))
+	for _, v := range t.Versions {
+		path := MetadataBlobPath(root, v.UUID)
+		out = append(out, VersionView{
+			Kind:         "metadata",
+			ID:           v.UUID,
+			Path:         path,
+			Exists:       fileExists(path),
+			Size:         v.Size,
+			SavedAt:      v.SavedAt,
+			LastModified: v.LastModified,
+			Current:      v.UUID == t.Current,
+		})
+	}
+	for _, b := range t.BodyVersions {
+		path := BodyPath(root, b.SHA256)
+		out = append(out, VersionView{
+			Kind:         "body",
+			ID:           b.SHA256,
+			Path:         path,
+			Exists:       fileExists(path),
+			Size:         b.Size,
+			SavedAt:      b.DownloadedAt,
+			LastModified: b.LastModified,
+			ContentType:  b.ContentType,
+			Current:      b.SHA256 == t.CurrentBody,
+		})
+	}
+	return out
+}
+
+// TopicState returns "removed" when the topic has been deleted upstream and
+// "active" otherwise.
+func TopicState(t *TopicIndex) string {
+	if t != nil && !t.RemovedAt.IsZero() {
+		return "removed"
+	}
+	return "active"
 }
 
 type topicEntry struct {
@@ -252,6 +317,7 @@ func (s *Store) resolveFromEntry(te *topicEntry, kind string) Resolved {
 func (s *Store) Search(q SearchQuery) []SearchHit {
 	wantExt := strings.ToLower(strings.TrimPrefix(q.Ext, "."))
 	tokens := tokenize(q.Terms)
+	stateFilter := strings.ToLower(strings.TrimSpace(q.State))
 	courseFilter := make(map[string]struct{}, len(q.CourseIDs))
 	for _, c := range q.CourseIDs {
 		c = strings.TrimSpace(c)
@@ -269,6 +335,9 @@ func (s *Store) Search(q SearchQuery) []SearchHit {
 			continue
 		}
 		if q.Type != "" && t.Type != q.Type {
+			continue
+		}
+		if stateFilter != "" && TopicState(t) != stateFilter {
 			continue
 		}
 		if len(courseFilter) > 0 {
@@ -303,6 +372,8 @@ func (s *Store) Search(q SearchQuery) []SearchHit {
 			Current:      t.Current,
 			CurrentBody:  t.CurrentBody,
 			HasBody:      s.bodyOnDisk(t),
+			State:        TopicState(t),
+			RemovedAt:    t.RemovedAt,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -393,21 +464,23 @@ func statOK(p string) (present bool, err error) {
 }
 
 type Status struct {
-	Root          string    `json:"root"`
-	Exists        bool      `json:"exists"`
-	SchemaVersion int       `json:"schemaVersion"`
-	StoreVersion  int       `json:"storeVersion"`
-	UpdatedAt     time.Time `json:"updatedAt"`
-	Courses       int       `json:"courses"`
-	Topics        int       `json:"topics"`
-	FileTopics    int       `json:"fileTopics"`
-	BodiesPresent int       `json:"bodiesPresent"`
-	MissingBodies int       `json:"missingBodies"`
-	MetaBlobs     int       `json:"metaBlobs"`
-	BodyBlobs     int       `json:"bodyBlobs"`
-	MetaBytes     int64     `json:"metaBytes"`
-	BodyBytes     int64     `json:"bodyBytes"`
-	LockHeld      bool      `json:"lockHeld"`
+	Root           string    `json:"root"`
+	Exists         bool      `json:"exists"`
+	SchemaVersion  int       `json:"schemaVersion"`
+	StoreVersion   int       `json:"storeVersion"`
+	UpdatedAt      time.Time `json:"updatedAt"`
+	Courses        int       `json:"courses"`
+	Topics         int       `json:"topics"`
+	FileTopics     int       `json:"fileTopics"`
+	RemovedTopics  int       `json:"removedTopics"`
+	RemovedCourses int       `json:"removedCourses"`
+	BodiesPresent  int       `json:"bodiesPresent"`
+	MissingBodies  int       `json:"missingBodies"`
+	MetaBlobs      int       `json:"metaBlobs"`
+	BodyBlobs      int       `json:"bodyBlobs"`
+	MetaBytes      int64     `json:"metaBytes"`
+	BodyBytes      int64     `json:"bodyBytes"`
+	LockHeld       bool      `json:"lockHeld"`
 }
 
 func LoadStatus(root string) (Status, error) {
@@ -454,10 +527,22 @@ func LoadStatus(root string) (Status, error) {
 		if err != nil {
 			return st, err
 		}
+		removed := !ci.RemovedAt.IsZero()
+		if !removed {
+			if e, ok := idx.Courses[cid]; ok && e != nil {
+				removed = !e.RemovedAt.IsZero()
+			}
+		}
+		if removed {
+			st.RemovedCourses++
+		}
 		st.Topics += len(ci.Topics)
 		for _, t := range ci.Topics {
 			if t == nil {
 				continue
+			}
+			if !t.RemovedAt.IsZero() {
+				st.RemovedTopics++
 			}
 			if t.Type == "" || t.Type == "File" {
 				st.FileTopics++

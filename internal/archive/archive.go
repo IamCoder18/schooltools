@@ -71,6 +71,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/http/cookiejar"
 	"net/url"
 	"os"
@@ -87,6 +88,11 @@ import (
 )
 
 var errSessionExpired = errors.New("session expired; run 'schooltools login'")
+
+// errCourseGone marks a 404 from the course TOC endpoint: the course no
+// longer exists (or is no longer visible to this user). Run treats it as
+// "mark the course removed and continue" rather than aborting the pass.
+var errCourseGone = errors.New("course no longer available")
 
 // errTransport marks a transport-level failure (connection refused, DNS
 // failure, timeout, reset) rather than an HTTP status response. Callers
@@ -112,8 +118,13 @@ const (
 	// would confuse older readers. v3 added bodies (blobs/<sha256>.bin) and
 	// per-topic body-version tracking. v4 makes prune trim version/
 	// body-version records that point at removed blobs (history becomes
-	// current-only after a prune) so no index entry can dangle.
-	SchemaVersion = 4
+	// current-only after a prune) so no index entry can dangle. v5 adds
+	// liveness tracking: TopicIndex/CourseIndex/IndexEntry carry a RemovedAt
+	// timestamp so topics, files, and courses that D2L has deleted are kept
+	// on disk but clearly marked. The new fields are omitempty, so older
+	// binaries still read a v5 store; the bump lets status/verify detect a
+	// pre-liveness store and prune rewrite it.
+	SchemaVersion = 5
 	// indexFileName is the global manifest.
 	indexFileName = "index.json"
 	// blobsDirName holds every document blob, named only by UUID.
@@ -154,6 +165,10 @@ type IndexEntry struct {
 	TopicsTotal  int       `json:"TopicsTotal"`
 	TopicsNew    int       `json:"TopicsNew"`
 	TopicsStale  int       `json:"TopicsStale"`
+	// RemovedAt is set when a full pass no longer sees this course in the
+	// manageCourses list. Zero means the course is (or was last known to
+	// be) offered. The course's data is always retained.
+	RemovedAt time.Time `json:"removedAt,omitempty"`
 }
 
 // Index is the global archive manifest.
@@ -219,6 +234,12 @@ type TopicIndex struct {
 	// File-body tracking. Empty for non-File topics.
 	CurrentBody  string        `json:"currentBody,omitempty"`  // SHA-256 of latest body
 	BodyVersions []BodyVersion `json:"bodyVersions,omitempty"` // body-version history (newest at end)
+
+	// RemovedAt is set when a successful TOC fetch no longer lists this
+	// topic. Zero means the topic is live in D2L. A removed topic keeps
+	// its Current/Versions/CurrentBody/BodyVersions so old revisions stay
+	// reachable; if the topic reappears the timestamp is cleared.
+	RemovedAt time.Time `json:"removedAt,omitempty"`
 }
 
 // CourseIndex is the per-course diff driver + blob pointer map. It is the
@@ -232,6 +253,10 @@ type CourseIndex struct {
 	IsActive  bool                `json:"isActive"`
 	UpdatedAt time.Time           `json:"updatedAt"`
 	Topics    map[int]*TopicIndex `json:"topics"`
+	// RemovedAt is set when the course is no longer offered (a full pass
+	// did not see it, or its TOC returned 404). Zero means offered/known.
+	// The course directory and every topic are retained.
+	RemovedAt time.Time `json:"removedAt,omitempty"`
 }
 
 // Result summarises one archive pass for human display.
@@ -247,6 +272,12 @@ type Result struct {
 	BodiesFetched  int
 	BodiesReused   int
 	BodiesFailed   int
+	// RemovedTopics counts topics that were present in a previous pass but
+	// are no longer in D2L's TOC (kept on disk, marked removedAt).
+	RemovedTopics int
+	// RemovedCourses counts courses a full pass no longer sees in
+	// manageCourses (kept on disk, marked removedAt).
+	RemovedCourses int
 }
 
 // DiffResult is the structured output of a Diff pass — what would a Run
@@ -259,6 +290,8 @@ type DiffResult struct {
 	TopicsStale      int
 	TopicsBroken     int
 	BodiesWouldFetch int
+	RemovedTopics    int
+	RemovedCourses   int
 	PerCourse        []CourseDiff
 }
 
@@ -272,6 +305,7 @@ type CourseDiff struct {
 	TopicsUnchanged  int
 	TopicsBroken     int
 	BodiesWouldFetch int
+	RemovedTopics    int
 	WouldFetchIDs    []int
 }
 
@@ -582,6 +616,38 @@ func Run(opts Options) (Result, error) {
 
 	result := Result{Root: opts.Root, CoursesScanned: len(courses)}
 
+	// A full pass (no explicit CourseIDs) is the only scope in which a
+	// course missing from manageCourses means "deleted upstream". Mark
+	// those courses removed now; scoped passes must never do this, since
+	// an unlisted course there is simply out of scope.
+	fullPass := len(opts.CourseIDs) == 0
+	if fullPass {
+		listed := make(map[string]struct{}, len(courses))
+		for _, c := range courses {
+			listed[c.OrgUnitId] = struct{}{}
+		}
+		for cid, e := range idx.Courses {
+			if _, ok := listed[cid]; ok {
+				continue
+			}
+			if e.RemovedAt.IsZero() {
+				e.RemovedAt = now()
+				result.RemovedCourses++
+				// Mirror the mark onto the per-course index when one
+				// exists, so status/list agree regardless of which file
+				// they read. Never create a directory for a phantom
+				// global-index entry.
+				courseIndexPath := filepath.Join(opts.Root, coursesDirName, safeID(cid), courseIndexFileName)
+				if _, serr := os.Stat(courseIndexPath); serr == nil {
+					if ci, lerr := LoadCourseIndex(opts.Root, cid); lerr == nil {
+						ci.RemovedAt = e.RemovedAt
+						_ = SaveCourseIndex(opts.Root, cid, ci)
+					}
+				}
+			}
+		}
+	}
+
 	for i, c := range courses {
 		entry, ok := idx.Courses[c.OrgUnitId]
 		if !ok {
@@ -592,6 +658,7 @@ func Run(opts Options) (Result, error) {
 		entry.Name = c.Name
 		entry.Code = c.Code
 		entry.IsActive = c.IsActive
+		entry.RemovedAt = time.Time{}
 
 		emit(opts.Progress, ProgressEvent{
 			Phase:      "toc",
@@ -606,6 +673,30 @@ func Run(opts Options) (Result, error) {
 
 		stale, err := archiveCourse(opts, c, now)
 		if err != nil {
+			if errors.Is(err, errCourseGone) {
+				// The course's TOC 404'd: it is gone (or hidden). Keep
+				// everything on disk, mark it removed, and continue.
+				if entry.RemovedAt.IsZero() {
+					entry.RemovedAt = now()
+					result.RemovedCourses++
+				}
+				ci, lerr := LoadCourseIndex(opts.Root, c.OrgUnitId)
+				if lerr == nil {
+					ci.RemovedAt = entry.RemovedAt
+					_ = SaveCourseIndex(opts.Root, c.OrgUnitId, ci)
+				}
+				emit(opts.Progress, ProgressEvent{
+					Phase:      "course-done",
+					CourseID:   c.OrgUnitId,
+					CourseName: c.Name,
+					Done:       i + 1,
+					Total:      len(courses),
+					Fetched:    result.TopicsFetched,
+					Stale:      result.TopicsStale,
+					Checked:    result.TopicsChecked,
+				})
+				continue
+			}
 			return result, fmt.Errorf("archive: course %s: %w", c.OrgUnitId, err)
 		}
 		result.TopicsChecked += stale.checked
@@ -616,6 +707,7 @@ func Run(opts Options) (Result, error) {
 		result.BodiesFetched += stale.bodiesNew
 		result.BodiesReused += stale.bodiesReused
 		result.BodiesFailed += stale.bodiesErr
+		result.RemovedTopics += stale.removed
 
 		entry.TopicsTotal = stale.checked
 		entry.TopicsNew = stale.fetched
@@ -698,6 +790,22 @@ func Diff(opts Options) (DiffResult, error) {
 		emit(opts.Progress, ProgressEvent{Phase: "list", Total: len(courses), Done: 0})
 	}
 
+	// Preview course-level removals for a full pass only (see Run).
+	if len(opts.CourseIDs) == 0 {
+		listed := make(map[string]struct{}, len(courses))
+		for _, c := range courses {
+			listed[c.OrgUnitId] = struct{}{}
+		}
+		for cid, e := range idx.Courses {
+			if _, ok := listed[cid]; ok {
+				continue
+			}
+			if e.RemovedAt.IsZero() {
+				result.RemovedCourses++
+			}
+		}
+	}
+
 	for i, c := range courses {
 		emit(opts.Progress, ProgressEvent{
 			Phase:      "toc",
@@ -709,6 +817,15 @@ func Diff(opts Options) (DiffResult, error) {
 
 		cd, err := diffCourse(opts, c)
 		if err != nil {
+			if errors.Is(err, errCourseGone) {
+				result.RemovedCourses++
+				result.PerCourse = append(result.PerCourse, CourseDiff{
+					CourseID:   c.OrgUnitId,
+					CourseName: c.Name,
+					CourseCode: c.Code,
+				})
+				continue
+			}
 			return result, fmt.Errorf("diff: course %s: %w", c.OrgUnitId, err)
 		}
 		result.CoursesScanned++
@@ -717,6 +834,7 @@ func Diff(opts Options) (DiffResult, error) {
 		result.TopicsStale += cd.TopicsUnchanged
 		result.TopicsBroken += cd.TopicsBroken
 		result.BodiesWouldFetch += cd.BodiesWouldFetch
+		result.RemovedTopics += cd.RemovedTopics
 		result.PerCourse = append(result.PerCourse, cd)
 
 		emit(opts.Progress, ProgressEvent{
@@ -755,6 +873,18 @@ func diffCourse(opts Options, c Course) (CourseDiff, error) {
 		CourseID:   c.OrgUnitId,
 		CourseName: c.Name,
 		CourseCode: c.Code,
+	}
+	present := make(map[int]struct{})
+	for _, t := range flattenTopics(toc.Modules) {
+		present[t.TopicId] = struct{}{}
+	}
+	for id, ti := range ci.Topics {
+		if ti == nil {
+			continue
+		}
+		if _, ok := present[id]; !ok && ti.RemovedAt.IsZero() {
+			cd.RemovedTopics++
+		}
 	}
 	for _, t := range flattenTopics(toc.Modules) {
 		cd.TopicsTotal++
@@ -802,7 +932,7 @@ func diffCourse(opts Options, c Course) (CourseDiff, error) {
 type courseStats struct {
 	stale, checked, fetched            int
 	bodiesNew, bodiesReused, bodiesErr int
-	failed, skipped                    int
+	failed, skipped, removed           int
 }
 
 // archiveCourse runs a single course's archive pass and returns the
@@ -828,6 +958,29 @@ func archiveCourseV2(opts Options, c Course, now func() time.Time) (courseStats,
 	ci.Name = c.Name
 	ci.Code = c.Code
 	ci.IsActive = c.IsActive
+	ci.RemovedAt = time.Time{}
+
+	// Liveness: a topic that was archived before but is absent from this
+	// (successful) TOC has been deleted upstream. Mark it removed but keep
+	// every blob and version record; clear the mark for topics that are
+	// present again.
+	present := make(map[int]struct{})
+	for _, t := range flattenTopics(toc.Modules) {
+		present[t.TopicId] = struct{}{}
+	}
+	for id, ti := range ci.Topics {
+		if ti == nil {
+			continue
+		}
+		if _, ok := present[id]; ok {
+			ti.RemovedAt = time.Time{}
+			continue
+		}
+		if ti.RemovedAt.IsZero() {
+			ti.RemovedAt = now()
+			s.removed++
+		}
+	}
 
 	// abortWithIndex persists whatever the pass has already archived
 	// before returning a fatal error. The store is append-only at the
@@ -1133,6 +1286,9 @@ func fetchTocFor(base, orgUnitID string, jar *cookiejar.Jar) (content.TocRespons
 	if res.StatusCode != 200 {
 		if res.StatusCode == 401 || res.StatusCode == 403 {
 			return content.TocResponse{}, errSessionExpired
+		}
+		if res.StatusCode == http.StatusNotFound {
+			return content.TocResponse{}, errCourseGone
 		}
 		return content.TocResponse{}, newStatusError(res,
 			fmt.Sprintf("D2L API returned %d %s for %s", res.StatusCode, res.Status, res.Request.URL))
